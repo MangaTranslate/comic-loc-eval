@@ -1,0 +1,37 @@
+cff-version: 1.2.0
+message: "If you use comic-loc-eval in academic or industrial research, please cite it using the metadata below."
+type: software
+title: "comic-loc-eval: A Standalone Evaluation and Validation Toolkit for Multimodal Comic and Manga Localization"
+version: 0.1.0
+date-released: "2026-12-27"
+license: MIT
+repository-code: "https://github.com/MangaTranslate/comic-loc-eval"
+url: "https://www.mangatranslate.com"
+authors:
+  - family-names: "Lin"
+    given-names: "Ethan"
+    affiliation: "Principal Systems Engineer, Ficory LLC (MangaTranslate Research)"
+    email: "hello@mangatranslate.com"
+    website: "https://www.mangatranslate.com"
+abstract: >-
+  comic-loc-eval is a standalone, MIT-licensed Python toolkit for reproducible,
+  offline evaluation of end-to-end comic, manga, and vertical webtoon localization
+  pipelines. It provides Document v5 layered schema validation, 1:1 bipartite
+  detection and reading-order auditing, vertical-script-aware Unicode NFC CER/WER,
+  a three-rule Residual Source-Text Ghost detector, dual raw-vs-composited
+  unmasked artwork fidelity (CIELAB delta-E, bit-exact PNG integrity, PSNR, SSIM,
+  and optional ring-LPIPS), glossary consistency and 12-code taxonomy aggregation,
+  work-level clustered paired bootstrap significance testing, and an optional
+  standards-compliant MCP (2025-11-25) runner.
+keywords:
+  - comic translation
+  - manga ocr
+  - multimodal machine translation
+  - document layout analysis
+  - screentone inpainting
+  - reproducible benchmarking
+  - document v5
+  - model context protocol
+contact:
+  - name: "MangaTranslate Research"
+    email: "hello@mangatranslate.com"

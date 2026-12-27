@@ -1,0 +1,16 @@
+site_name: comic-loc-eval
+site_description: Standalone MIT Evaluation and Document v5 Validation Toolkit for Multimodal Comic and Manga Localization
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - content.code.copy
+nav:
+  - Overview: index.md
+  - Document v5 Schema: document_v5_schema.md
+  - Metrics Specification: metrics_specification.md
+  - API Reference: api_reference.md
+markdown_extensions:
+  - admonition
+  - tables
+  - fenced_code

@@ -7,7 +7,6 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
-from PIL import Image, ImageDraw
 from scipy.optimize import linear_sum_assignment
 
 from comic_loc_eval.docv5 import DocumentBlock, DocumentV5, Point2D, Polygon, ProtectedRegion
@@ -96,31 +95,66 @@ def _clip_polygon_against_edge(
     return output
 
 
-def _raster_intersection_area(poly_a: Sequence[Point2D], poly_b: Sequence[Point2D]) -> float:
-    """Fallback exact-pixel raster intersection for arbitrary concave polygons."""
+def _rasterize_half_open_mask(
+    poly: Sequence[Point2D],
+    min_x: float,
+    min_y: float,
+    w: int,
+    h: int,
+    scale: float,
+) -> np.ndarray:
+    """Vectorized half-open pixel-center point-in-polygon rasterizer on a shared supersampled grid."""
+    xs = min_x + (np.arange(w, dtype=np.float64) + 0.5) / scale
+    ys = min_y + (np.arange(h, dtype=np.float64) + 0.5) / scale
+    gx, gy = np.meshgrid(xs, ys)
+    inside = np.zeros((h, w), dtype=bool)
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = float(poly[i][0]), float(poly[i][1])
+        x2, y2 = float(poly[(i + 1) % n][0]), float(poly[(i + 1) % n][1])
+        cond = (y1 > gy) != (y2 > gy)
+        if not np.any(cond):
+            continue
+        x_int = x1 + (gy[cond] - y1) * (x2 - x1) / (y2 - y1)
+        inside[cond] ^= gx[cond] < x_int
+    return inside
+
+
+def _raster_pair_areas(
+    poly_a: Sequence[Point2D],
+    poly_b: Sequence[Point2D],
+) -> tuple[float, float, float]:
+    """Computes `(area_a, area_b, inter_area)` on an identical supersampled half-open grid.
+
+    Guarantees `0.0 <= inter_area <= min(area_a, area_b)` even for arbitrary concave polygons.
+    """
     xs = [p[0] for p in poly_a] + [p[0] for p in poly_b]
     ys = [p[1] for p in poly_a] + [p[1] for p in poly_b]
-    min_x = math.floor(min(xs))
-    min_y = math.floor(min(ys))
-    max_x = math.ceil(max(xs))
-    max_y = math.ceil(max(ys))
-    w = max(1, max_x - min_x + 2)
-    h = max(1, max_y - min_y + 2)
-    scale = 1.0
-    if max(w, h) > 2048:
-        scale = 2048.0 / float(max(w, h))
-        w = max(1, int(math.ceil(w * scale)))
-        h = max(1, int(math.ceil(h * scale)))
+    min_x = float(math.floor(min(xs)))
+    min_y = float(math.floor(min(ys)))
+    max_x = float(math.ceil(max(xs)))
+    max_y = float(math.ceil(max(ys)))
+    span_x = max(1.0, max_x - min_x)
+    span_y = max(1.0, max_y - min_y)
+    scale = 4.0
+    if max(span_x, span_y) * scale > 512.0:
+        scale = 512.0 / max(span_x, span_y)
+    w = max(1, int(math.ceil(span_x * scale)))
+    h = max(1, int(math.ceil(span_y * scale)))
 
-    def _draw(poly: Sequence[Point2D]) -> np.ndarray:
-        img = Image.new("L", (w, h), 0)
-        shifted = [((p[0] - min_x) * scale, (p[1] - min_y) * scale) for p in poly]
-        ImageDraw.Draw(img).polygon(shifted, fill=1)
-        return np.asarray(img, dtype=bool)
+    ma = _rasterize_half_open_mask(poly_a, min_x, min_y, w, h, scale)
+    mb = _rasterize_half_open_mask(poly_b, min_x, min_y, w, h, scale)
+    cell_area = 1.0 / (scale * scale)
+    area_a = float(ma.sum()) * cell_area
+    area_b = float(mb.sum()) * cell_area
+    inter = float(np.logical_and(ma, mb).sum()) * cell_area
+    return area_a, area_b, inter
 
-    ma = _draw(poly_a)
-    mb = _draw(poly_b)
-    return float(np.logical_and(ma, mb).sum()) / (scale * scale)
+
+def _raster_intersection_area(poly_a: Sequence[Point2D], poly_b: Sequence[Point2D]) -> float:
+    """Fallback supersampled half-open raster intersection for arbitrary concave polygons."""
+    _, _, inter = _raster_pair_areas(poly_a, poly_b)
+    return min(inter, polygon_area(poly_a), polygon_area(poly_b))
 
 
 def _bbox(poly: Sequence[Point2D]) -> tuple[float, float, float, float]:
@@ -133,7 +167,7 @@ def polygon_intersection_area(poly_a: Sequence[Point2D], poly_b: Sequence[Point2
     """Computes intersection area between two 2D polygons.
 
     Uses exact Sutherland–Hodgman clipping when both polygons are convex, and falls
-    back cleanly to high-resolution raster intersection for concave polygons.
+    back cleanly to supersampled half-open raster intersection for concave polygons.
     """
     if len(poly_a) < 3 or len(poly_b) < 3:
         return 0.0
@@ -157,11 +191,22 @@ def polygon_intersection_area(poly_a: Sequence[Point2D], poly_b: Sequence[Point2
 
 def polygon_iou(poly_a: Sequence[Point2D], poly_b: Sequence[Point2D]) -> float:
     """Computes Intersection-over-Union (IoU) in `[0.0, 1.0]` for two 2D polygons."""
-    area_a = polygon_area(poly_a)
-    area_b = polygon_area(poly_b)
-    if area_a <= 0.0 or area_b <= 0.0:
+    if len(poly_a) < 3 or len(poly_b) < 3:
         return 0.0
-    inter = polygon_intersection_area(poly_a, poly_b)
+    ax0, ay0, ax1, ay1 = _bbox(poly_a)
+    bx0, by0, bx1, by1 = _bbox(poly_b)
+    if ax1 <= bx0 or bx1 <= ax0 or ay1 <= by0 or by1 <= ay0:
+        return 0.0
+    if is_convex_polygon(poly_a) and is_convex_polygon(poly_b):
+        area_a = polygon_area(poly_a)
+        area_b = polygon_area(poly_b)
+        if area_a <= 0.0 or area_b <= 0.0:
+            return 0.0
+        inter = polygon_intersection_area(poly_a, poly_b)
+    else:
+        area_a, area_b, inter = _raster_pair_areas(poly_a, poly_b)
+        if area_a <= 0.0 or area_b <= 0.0:
+            return 0.0
     union = area_a + area_b - inter
     if union <= 0.0:
         return 0.0
@@ -217,13 +262,13 @@ def compute_reading_order_metrics(
     for i in range(n):
         for j in range(i + 1, n):
             dg = gt_orders[i] - gt_orders[j]
-            if dg == 0:
+            dp = pred_orders[i] - pred_orders[j]
+            if dg == 0 or dp == 0:
                 continue
             comparable += 1
-            dp = pred_orders[i] - pred_orders[j]
             if dg * dp > 0:
                 concordant += 1
-            elif dg * dp < 0:
+            else:
                 discordant += 1
     if comparable == 0:
         return (None, None)

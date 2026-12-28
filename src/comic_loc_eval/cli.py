@@ -15,13 +15,19 @@ from comic_loc_eval.runners.local_dir import evaluate_backend, evaluate_director
 from comic_loc_eval.runners.mcp_streamable import McpStreamableBackend, McpStreamableClient
 
 
-def _extract_metric_series(report: dict[str, Any], metric_name: str) -> tuple[dict[str, float], dict[str, str]]:
-    """Extracts per-page numeric metric scores and work cluster IDs from an evaluation report JSON."""
+def _extract_metric_series(
+    report: dict[str, Any], metric_name: str
+) -> tuple[dict[str, float | None], dict[str, str]]:
+    """Extracts per-page numeric metric scores and work cluster IDs from an evaluation report JSON.
+
+    Returns `None` for optional metrics (e.g., `unmasked_ssim`) when absent on a page rather
+    than silently substituting `0.0`. `zero_edit_accept` preserves strict all-page denominators.
+    """
     pages = report.get("pages")
     if not isinstance(pages, list) or not pages:
         raise click.ClickException("Report JSON must contain a non-empty 'pages' array")
 
-    scores: dict[str, float] = {}
+    scores: dict[str, float | None] = {}
     clusters: dict[str, str] = {}
     for p in pages:
         pid = str(p["page_id"])
@@ -29,15 +35,19 @@ def _extract_metric_series(report: dict[str, Any], metric_name: str) -> tuple[di
         if metric_name == "zero_edit_accept":
             scores[pid] = 1.0 if bool(p.get("zero_edit_accept", False)) else 0.0
         elif metric_name == "recall":
-            scores[pid] = float((p.get("detection") or {}).get("recall", 0.0))
+            val = (p.get("detection") or {}).get("recall")
+            scores[pid] = float(val) if val is not None else None
         elif metric_name == "render_cer":
-            scores[pid] = float((p.get("ocr_and_ghost") or {}).get("render_cer", 1.0))
+            val = (p.get("ocr_and_ghost") or {}).get("render_cer")
+            scores[pid] = float(val) if val is not None else None
         elif metric_name == "ghost_rate":
-            scores[pid] = float((p.get("ocr_and_ghost") or {}).get("ghost_rate", 1.0))
+            val = (p.get("ocr_and_ghost") or {}).get("ghost_rate")
+            scores[pid] = float(val) if val is not None else None
         elif metric_name == "unmasked_ssim":
-            scores[pid] = float(((p.get("artwork") or {}).get("composited") or {}).get("ssim", 0.0))
+            val = ((p.get("artwork") or {}).get("composited") or {}).get("ssim")
+            scores[pid] = float(val) if val is not None else None
         elif metric_name in p:
-            scores[pid] = float(p[metric_name])
+            scores[pid] = float(p[metric_name]) if p[metric_name] is not None else None
         else:
             raise click.ClickException(f"Unsupported metric '{metric_name}' on page '{pid}'")
     return scores, clusters
@@ -158,10 +168,20 @@ def cmd_bootstrap_compare(
             "system-a and system-b must cover identical page sets to preserve strict paired denominators"
         )
 
+    valid_ids = [
+        pid
+        for pid in common_ids
+        if scores_a_map[pid] is not None and scores_b_map[pid] is not None
+    ]
+    if not valid_ids:
+        raise click.ClickException(
+            f"No pages with non-null '{metric}' values in both system-a and system-b"
+        )
+
     res = paired_cluster_bootstrap(
-        [scores_a_map[pid] for pid in common_ids],
-        [scores_b_map[pid] for pid in common_ids],
-        cluster_ids=[clusters_a[pid] for pid in common_ids],
+        [float(scores_a_map[pid]) for pid in valid_ids],  # type: ignore[arg-type]
+        [float(scores_b_map[pid]) for pid in valid_ids],  # type: ignore[arg-type]
+        cluster_ids=[clusters_a[pid] for pid in valid_ids],
         metric_name=metric,
         resamples=resamples,
         seed=seed,

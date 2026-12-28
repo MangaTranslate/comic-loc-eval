@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import time
 from io import BytesIO
@@ -18,10 +19,61 @@ from comic_loc_eval.runners.base import PagePrediction
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
 MAX_MCP_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MiB bounded JSON/image cap
+_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
+_TERMINAL_TASK_STATUSES: frozenset[str] = frozenset(
+    {
+        "completed",
+        "succeeded",
+        "failed",
+        "error",
+        "partial",
+        "partially_completed",
+        "cancelled",
+        "canceled",
+    }
+)
 
 
 class McpClientError(RuntimeError):
     """Raised on MCP transport, protocol, or server-side JSON-RPC errors."""
+
+
+def _parse_sse_jsonrpc(raw_bytes: bytes, *, expected_id: int) -> dict[str, Any]:
+    """Parses a `text/event-stream` response body for a matching JSON-RPC 2.0 response object."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    last_obj: dict[str, Any] | None = None
+    data_lines: list[str] = []
+
+    def _flush() -> dict[str, Any] | None:
+        if not data_lines:
+            return None
+        payload = "\n".join(data_lines).strip()
+        data_lines.clear()
+        if not payload or payload == "[DONE]":
+            return None
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip())
+        elif not line.strip():
+            obj = _flush()
+            if obj is not None:
+                if obj.get("id") == expected_id:
+                    return obj
+                last_obj = obj
+    obj = _flush()
+    if obj is not None:
+        if obj.get("id") == expected_id:
+            return obj
+        last_obj = obj
+    if last_obj is None:
+        raise McpClientError("MCP text/event-stream response contained no JSON-RPC payload")
+    return last_obj
 
 
 def _validate_mcp_url(url: str) -> str:
@@ -46,10 +98,14 @@ class McpStreamableClient:
         *,
         api_key: str | None = None,
         timeout_seconds: float = 60.0,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 0.05,
         client: httpx.Client | None = None,
     ) -> None:
         self.mcp_url = _validate_mcp_url(mcp_url)
         self._api_key = (api_key or "").strip() or None
+        self._max_retries = max(0, int(max_retries))
+        self._retry_backoff = max(0.0, float(retry_backoff_seconds))
         self._owns_client = client is None
         self._client = client or httpx.Client(timeout=timeout_seconds, follow_redirects=False)
         self._rpc_id = 0
@@ -84,38 +140,82 @@ class McpStreamableClient:
             hdrs["Authorization"] = f"Bearer {self._api_key}"
         return hdrs
 
+    def _post_bounded(self, payload: dict[str, Any], *, method: str) -> tuple[int, str, bytes]:
+        """Executes a bounded streaming POST with transient retry on 429/502/503/504."""
+        last_status = 0
+        for attempt in range(self._max_retries + 1):
+            try:
+                with self._client.stream(
+                    "POST", self.mcp_url, headers=self._headers(), json=payload
+                ) as resp:
+                    status = resp.status_code
+                    ctype = (resp.headers.get("content-type") or "").lower()
+                    if status in _RETRYABLE_STATUS_CODES and attempt < self._max_retries:
+                        last_status = status
+                        if self._retry_backoff > 0:
+                            time.sleep(self._retry_backoff * (2**attempt))
+                        continue
+                    if status >= 400:
+                        raise McpClientError(f"MCP server returned HTTP {status} for '{method}'")
+                    buf = bytearray()
+                    for chunk in resp.iter_bytes():
+                        buf.extend(chunk)
+                        if len(buf) > MAX_MCP_RESPONSE_BYTES:
+                            raise McpClientError(
+                                "MCP response exceeded maximum allowed byte size"
+                            )
+                    return status, ctype, bytes(buf)
+            except McpClientError:
+                raise
+            except httpx.HTTPError as exc:
+                if attempt < self._max_retries:
+                    if self._retry_backoff > 0:
+                        time.sleep(self._retry_backoff * (2**attempt))
+                    continue
+                raise McpClientError(
+                    f"MCP transport error on '{method}': {type(exc).__name__}"
+                ) from exc
+        raise McpClientError(f"MCP server returned HTTP {last_status} for '{method}'")
+
+    def send_notification(self, method: str, params: dict[str, Any] | None = None) -> None:
+        """Sends a JSON-RPC 2.0 notification (no `id` field, e.g., `notifications/initialized`)."""
+        payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self._post_bounded(payload, method=method)
+
     def rpc_call(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        req_id = self._next_id()
         payload = {
             "jsonrpc": "2.0",
-            "id": self._next_id(),
+            "id": req_id,
             "method": method,
             "params": params or {},
         }
-        try:
-            resp = self._client.post(self.mcp_url, headers=self._headers(), json=payload)
-        except httpx.HTTPError as exc:
-            raise McpClientError(f"MCP transport error on '{method}': {type(exc).__name__}") from exc
+        _, ctype, raw_bytes = self._post_bounded(payload, method=method)
+        if ctype.startswith("text/event-stream"):
+            body = _parse_sse_jsonrpc(raw_bytes, expected_id=req_id)
+        else:
+            try:
+                body = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                raise McpClientError(f"MCP server returned non-JSON body for '{method}'") from exc
 
-        if resp.status_code >= 400:
-            raise McpClientError(f"MCP server returned HTTP {resp.status_code} for '{method}'")
-        if len(resp.content) > MAX_MCP_RESPONSE_BYTES:
-            raise McpClientError("MCP response exceeded maximum allowed byte size")
-
-        try:
-            body = resp.json()
-        except ValueError as exc:
-            raise McpClientError(f"MCP server returned non-JSON body for '{method}'") from exc
         if not isinstance(body, dict):
             raise McpClientError("MCP JSON-RPC response must be a JSON object")
         if "error" in body and body["error"] is not None:
             err = body["error"]
             msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
             raise McpClientError(f"MCP JSON-RPC error on '{method}': {msg}")
+        if "id" not in body or body["id"] != req_id:
+            raise McpClientError(
+                f"MCP JSON-RPC id mismatch on '{method}': expected {req_id}, got {body.get('id')!r}"
+            )
         result = body.get("result")
         return result if isinstance(result, dict) else {"value": result}
 
     def initialize(self) -> dict[str, Any]:
-        return self.rpc_call(
+        res = self.rpc_call(
             "initialize",
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
@@ -123,6 +223,10 @@ class McpStreamableClient:
                 "clientInfo": {"name": "comic-loc-eval", "version": "0.1.0"},
             },
         )
+        # Complete MCP 2025-11-25 handshake with notifications/initialized
+        with contextlib.suppress(McpClientError):
+            self.send_notification("notifications/initialized")
+        return res
 
     def list_tools(self) -> list[str]:
         res = self.rpc_call("tools/list", {})
@@ -200,7 +304,7 @@ class McpStreamableBackend:
             image_id = str(submitted.get("image_id") or gt_doc.page_id)
             task_status = str(submitted.get("status") or "pending").lower()
             attempts = 0
-            while task_status not in ("completed", "succeeded", "failed", "error"):
+            while task_status not in _TERMINAL_TASK_STATUSES:
                 if attempts >= self._max_poll_attempts:
                     return PagePrediction(
                         page_id=gt_doc.page_id,

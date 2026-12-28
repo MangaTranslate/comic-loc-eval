@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import binary_dilation, gaussian_filter
+from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter
 
 from comic_loc_eval.docv5 import DocumentV5, Polygon
 
@@ -74,7 +76,7 @@ def build_text_and_ring_masks(
 
 def srgb_to_cielab(rgb: np.ndarray) -> np.ndarray:
     """Converts sRGB uint8/float `[0, 255]` array `(H, W, 3)` to CIE L*a*b* (D65 illuminant)."""
-    arr = np.asarray(rgb, dtype=np.float64) / 255.0
+    arr = np.clip(np.asarray(rgb, dtype=np.float64) / 255.0, 0.0, 1.0)
     linear = np.where(arr <= 0.04045, arr / 12.92, np.power((arr + 0.055) / 1.055, 2.4))
 
     # sRGB to CIE XYZ (D65)
@@ -121,10 +123,23 @@ def compute_masked_ssim(
     region_mask: np.ndarray,
     *,
     sigma: float = 1.5,
+    erode_interior: bool = True,
 ) -> float:
-    """Computes Gaussian-windowed SSIM (Wang et al., 2004) averaged over `region_mask == True`."""
+    """Computes Gaussian-windowed RGB 3-channel mean SSIM (Wang et al., 2004) over `region_mask`.
+
+    When `erode_interior=True`, erodes `region_mask` inward by `int(round(3.5 * sigma))`
+    (5 px at default `sigma=1.5`) so Gaussian filter support never bleeds edited text pixels
+    into untouched background pixels (safely falling back to `region_mask` if erosion empties it).
+    """
     if not region_mask.any():
         return 1.0
+    eval_mask = np.asarray(region_mask, dtype=bool)
+    if erode_interior:
+        win_rad = max(1, int(round(3.5 * sigma)))
+        struct = np.ones((2 * win_rad + 1, 2 * win_rad + 1), dtype=bool)
+        eroded = binary_erosion(eval_mask, structure=struct, border_value=True)
+        if eroded.any():
+            eval_mask = eroded
     a = np.asarray(rgb_a, dtype=np.float64)
     b = np.asarray(rgb_b, dtype=np.float64)
     c1 = (0.01 * 255.0) ** 2
@@ -148,8 +163,24 @@ def compute_masked_ssim(
         num = (2.0 * mu_ab + c1) * (2.0 * sig_ab + c2)
         den = (mu_a2 + mu_b2 + c1) * (sig_a2 + sig_b2 + c2)
         ssim_map = num / np.maximum(den, 1e-12)
-        channel_scores.append(float(np.mean(ssim_map[region_mask])))
+        channel_scores.append(float(np.mean(ssim_map[eval_mask])))
     return float(np.mean(channel_scores))
+
+
+@lru_cache(maxsize=1)
+def _get_cached_lpips_model() -> object:
+    import lpips as lpips_pkg  # type: ignore[import-not-found]
+
+    return lpips_pkg.LPIPS(net="alex", verbose=False)
+
+
+def _pad_min_size(arr: np.ndarray, min_dim: int = 32) -> np.ndarray:
+    h, w = arr.shape[:2]
+    pad_h = max(0, min_dim - h)
+    pad_w = max(0, min_dim - w)
+    if pad_h == 0 and pad_w == 0:
+        return arr
+    return np.pad(arr, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
 
 
 def _default_optional_lpips(
@@ -161,8 +192,9 @@ def _default_optional_lpips(
     if not ring_mask.any():
         return 0.0
     try:
-        import lpips as lpips_pkg  # type: ignore[import-not-found]
         import torch  # type: ignore[import-not-found]
+
+        loss_fn: Any = _get_cached_lpips_model()
     except ImportError:
         return None
 
@@ -172,14 +204,15 @@ def _default_optional_lpips(
     crop_a = orig_rgb[y0:y1, x0:x1].copy()
     crop_b = cand_rgb[y0:y1, x0:x1].copy()
     local_mask = ring_mask[y0:y1, x0:x1]
-    # Zero out non-ring pixels identically in both crops to isolate ring perceptual drift.
+    # Copy original pixels into non-ring region so perceptual drift is isolated strictly to the ring.
     crop_b[~local_mask] = crop_a[~local_mask]
+    crop_a = _pad_min_size(crop_a, min_dim=32)
+    crop_b = _pad_min_size(crop_b, min_dim=32)
 
     def _to_tensor(arr: np.ndarray) -> object:
         t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
         return t
 
-    loss_fn = lpips_pkg.LPIPS(net="alex", verbose=False)
     with torch.no_grad():
         val = loss_fn(_to_tensor(crop_a), _to_tensor(crop_b))
     return float(val.item())

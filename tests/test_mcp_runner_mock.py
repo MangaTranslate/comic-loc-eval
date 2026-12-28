@@ -45,10 +45,12 @@ def test_mcp_streamable_client_and_backend_mock_roundtrip(tmp_path: Path) -> Non
     def handler(request: httpx.Request) -> httpx.Response:
         seen_headers.append(dict(request.headers))
         body = json.loads(request.content.decode("utf-8"))
-        req_id = body["id"]
+        req_id = body.get("id")
         method = body["method"]
         params = body.get("params", {})
 
+        if method == "notifications/initialized":
+            return httpx.Response(202)
         if method == "initialize":
             return httpx.Response(
                 200,
@@ -229,3 +231,38 @@ def test_mcp_client_handles_errors_and_invalid_url() -> None:
         gt = validate_document_v5(make_sample_docv5_dict(page_id="p_fail"))
         pred = backend.predict_page(gt, None)
         assert pred.status == "failed"
+
+
+def test_mcp_client_sse_parsing_retry_and_id_validation() -> None:
+    calls = {"n": 0}
+
+    def sse_and_retry_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        req_id = body.get("id")
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "initialize":
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return httpx.Response(503, text="retry me")
+            sse_payload = (
+                f'event: message\ndata: {{"jsonrpc":"2.0","id":{req_id},'
+                f'"result":{{"protocolVersion":"{MCP_PROTOCOL_VERSION}"}}}}\n\n'
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, text=sse_payload)
+        if method == "bad_id":
+            return httpx.Response(200, json={"jsonrpc": "2.0", "id": 9999, "result": {}})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": req_id, "result": {"ok": True}})
+
+    with McpStreamableClient(
+        "https://mcp.example.test/api/v3/mcp",
+        max_retries=2,
+        retry_backoff_seconds=0.0,
+        client=httpx.Client(transport=httpx.MockTransport(sse_and_retry_handler)),
+    ) as client:
+        res = client.initialize()
+        assert res["protocolVersion"] == MCP_PROTOCOL_VERSION
+        assert calls["n"] == 2
+        with pytest.raises(McpClientError, match="id mismatch"):
+            client.rpc_call("bad_id")

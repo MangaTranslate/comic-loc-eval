@@ -215,3 +215,39 @@ def test_local_dir_missing_invalid_raw_and_failure_branches(tmp_path: Path) -> N
     res = runner.invoke(main, ["eval-dir", "--gt", str(gt_dir), "--pred", str(pred_dir)])
     assert res.exit_code == 0
     assert json.loads(res.output)["total_pages"] == 4
+
+
+def test_local_dir_missing_image_gt_target_lang_and_cli_none_filtering(tmp_path: Path) -> None:
+    """Verify missing_image status, gt_doc.target_lang, ring_pixel_count, and None filtering."""
+    from comic_loc_eval.cli import _extract_metric_series
+
+    gt_dir = tmp_path / "gt"
+    pred_dir = tmp_path / "pred"
+    gt_img_dir = tmp_path / "gt_img"
+    pred_img_dir = tmp_path / "pred_img"
+    for d in (gt_dir, pred_dir, gt_img_dir, pred_img_dir):
+        d.mkdir()
+
+    plate = make_synthetic_manga_page()
+    # Page 1: GT has image + target_lang='en'; prediction lies target_lang='ja' & leaks kana, and lacks image!
+    gt_doc = make_sample_docv5_dict(page_id="p_guard", work_id="w1")
+    gt_doc["target_lang"] = "en"
+    gt_doc["blocks"][0]["text"]["references"] = {"en": "The Forgotten Gate opens."}
+    pred_doc = copy.deepcopy(gt_doc)
+    pred_doc["target_lang"] = "ja"  # malicious/wrong pred target_lang must NOT disable Rule-1!
+    pred_doc["blocks"][0]["text"]["translated"] = "The Forgotten が開く"
+    pred_doc["blocks"][0]["text"]["runs"] = []
+    (gt_dir / "p_guard.json").write_text(json.dumps(gt_doc), encoding="utf-8")
+    (pred_dir / "p_guard.json").write_text(json.dumps(pred_doc), encoding="utf-8")
+    _write_png(gt_img_dir / "p_guard.png", plate)
+
+    rep = evaluate_directory(
+        gt_dir, pred_dir, gt_images_dir=gt_img_dir, pred_images_dir=pred_img_dir
+    )
+    p = rep.pages[0]
+    assert p.status == "missing_image"
+    assert not p.zero_edit_accept
+    assert p.ocr_and_ghost is not None and p.ocr_and_ghost["ghost_count"] >= 1
+
+    scores, _ = _extract_metric_series(rep.to_dict(), "unmasked_ssim")
+    assert scores["p_guard"] is None

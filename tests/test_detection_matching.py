@@ -114,3 +114,15 @@ def test_reading_order_returns_none_when_fewer_than_two_comparable_pairs() -> No
     assert compute_reading_order_metrics([], []) == (None, None)
     assert compute_reading_order_metrics([0], [0]) == (None, None)
     assert compute_reading_order_metrics([1, 1], [0, 1]) == (None, None)
+    # Tied predictions against distinct GT orders are skipped (aligned with manga-ocr-bench)
+    assert compute_reading_order_metrics([0, 1], [0, 0]) == (None, None)
+    assert compute_reading_order_metrics([0, 1, 2], [0, 0, 1]) == (1.0, 1.0)
+
+
+def test_concave_pentagon_vs_square_iou_is_exact_075() -> None:
+    """Supersampled half-open grid prevents +28% PIL rounding error on concave polygons."""
+    concave = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 5.0), (0.0, 10.0)]
+    square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    assert polygon_area(concave) == pytest.approx(75.0)
+    assert polygon_intersection_area(concave, square) == pytest.approx(75.0, abs=1.0)
+    assert polygon_iou(concave, square) == pytest.approx(0.75, abs=0.02)

@@ -78,3 +78,28 @@ def test_work_clustered_paired_bootstrap_deterministic_and_significant() -> None
     assert same.mean_diff == 0.0
     assert same.p_value == 1.0
     assert not same.significant
+
+
+def test_bootstrap_single_cluster_rejected_and_glossary_word_boundary() -> None:
+    # Single cluster must raise ValueError instead of fabricating p=0.000999
+    with pytest.raises(ValueError, match="at least 2 clusters"):
+        paired_cluster_bootstrap([0.0, 0.0], [1.0, 1.0], cluster_ids=["w1", "w1"], resamples=200)
+
+    # Small cluster count (n=3) constant diff must obey sign-flip floor 2/2^3 = 0.25 -> not significant
+    small = paired_cluster_bootstrap(
+        [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], cluster_ids=["w1", "w2", "w3"], resamples=500, seed=42
+    )
+    assert small.p_value >= 0.25
+    assert not small.significant
+
+    # ASCII glossary term "AI" must NOT falsely match inside "WAIT"
+    g = [GlossaryEntry(source="人工知能", target="AI", case_sensitive=False)]
+    res_miss = evaluate_glossary_adherence(["人工知能が動く"], ["WAIT for it!"], g)
+    assert res_miss.applicable_terms == 1
+    assert res_miss.adhered_terms == 0
+    res_hit = evaluate_glossary_adherence(["人工知能が動く"], ["The AI awakens!"], g)
+    assert res_hit.adhered_terms == 1
+
+    # Mismatched sequence lengths must raise ValueError
+    with pytest.raises(ValueError, match="equal length"):
+        evaluate_glossary_adherence(["a", "b"], ["c"], g)

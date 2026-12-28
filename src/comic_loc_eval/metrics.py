@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -54,12 +55,29 @@ class GlossaryScore:
     missed_terms: list[str] = field(default_factory=list)
 
 
+def _term_matches(term: str, text: str, *, case_sensitive: bool) -> bool:
+    """Matches glossary terms using ASCII word boundaries for Latin terms to avoid substring false hits."""
+    if not term or not text:
+        return False
+    is_ascii_word = term.isascii() and (term[0].isalnum() or term[-1].isalnum())
+    if is_ascii_word:
+        prefix = r"(?<![A-Za-z0-9_])" if term[0].isalnum() else ""
+        suffix = r"(?![A-Za-z0-9_])" if term[-1].isalnum() else ""
+        flags = 0 if case_sensitive else re.IGNORECASE
+        return re.search(prefix + re.escape(term) + suffix, text, flags=flags) is not None
+    if case_sensitive:
+        return term in text
+    return term.casefold() in text.casefold()
+
+
 def evaluate_glossary_adherence(
     source_texts: Sequence[str],
     translated_texts: Sequence[str],
     glossary: Sequence[GlossaryEntry],
 ) -> GlossaryScore:
     """Computes exact glossary consistency rate over all glossary entries appearing in source."""
+    if len(source_texts) != len(translated_texts):
+        raise ValueError("source_texts and translated_texts must have equal length")
     if not glossary:
         return GlossaryScore(applicable_terms=0, adhered_terms=0, adherence_rate=None)
 
@@ -67,18 +85,14 @@ def evaluate_glossary_adherence(
     adhered = 0
     missed: list[str] = []
 
-    for src, tgt in zip(source_texts, translated_texts, strict=False):
+    for src, tgt in zip(source_texts, translated_texts, strict=True):
         s_raw = src or ""
         t_raw = tgt or ""
         for entry in glossary:
-            if entry.case_sensitive:
-                src_hit = entry.source in s_raw
-                tgt_hit = entry.target in t_raw
-            else:
-                src_hit = entry.source.casefold() in s_raw.casefold()
-                tgt_hit = entry.target.casefold() in t_raw.casefold()
+            src_hit = _term_matches(entry.source, s_raw, case_sensitive=entry.case_sensitive)
             if src_hit:
                 applicable += 1
+                tgt_hit = _term_matches(entry.target, t_raw, case_sensitive=entry.case_sensitive)
                 if tgt_hit:
                     adhered += 1
                 else:
@@ -242,6 +256,8 @@ def paired_cluster_bootstrap(
 
     cluster_keys = sorted(grouped.keys())
     n_clusters = len(cluster_keys)
+    if n_clusters < 2:
+        raise ValueError("paired_cluster_bootstrap requires at least 2 clusters")
     cluster_diff_sums = np.array(
         [sum(b - a for a, b in grouped[k]) for k in cluster_keys],
         dtype=np.float64,
@@ -270,14 +286,17 @@ def paired_cluster_bootstrap(
     ci_low = float(np.percentile(boot_diffs, 100.0 * (alpha / 2.0)))
     ci_high = float(np.percentile(boot_diffs, 100.0 * (1.0 - alpha / 2.0)))
 
-    # Standard paired two-sided bootstrap p-value under H0: E[B - A] = 0 via shift centering.
+    # Standard paired two-sided bootstrap p-value under H0: E[B - A] = 0 via shift centering,
+    # floored by the exact cluster sign-flip bound 2 / 2^n_clusters for small / zero-variance clusters.
     centered = boot_diffs - np.mean(boot_diffs)
     if abs(obs_diff) <= 1e-15:
         p_value = 1.0
     else:
-        p_value = float((np.sum(np.abs(centered) >= abs(obs_diff)) + 1.0) / (resamples + 1.0))
+        raw_p = float((np.sum(np.abs(centered) >= abs(obs_diff)) + 1.0) / (resamples + 1.0))
+        sign_flip_floor = min(1.0, 2.0 / float(2**n_clusters)) if n_clusters <= 30 else 0.0
+        p_value = max(raw_p, sign_flip_floor)
 
-    significant = (ci_low > 0.0) or (ci_high < 0.0)
+    significant = (p_value < alpha) and ((ci_low > 0.0) or (ci_high < 0.0))
     return PairedBootstrapResult(
         metric_name=metric_name,
         n_pages=n,

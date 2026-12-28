@@ -113,3 +113,21 @@ def test_artwork_edge_cases_and_shape_guards(synthetic_plate_rgb: np.ndarray) ->
             synthetic_plate_rgb,
             text_mask=np.zeros((10, 10), dtype=bool),
         )
+
+
+def test_masked_ssim_erodes_interior_to_eliminate_gaussian_bleed_and_srgb_clips() -> None:
+    """Bit-exact unedited regions right next to heavy edited masks must yield SSIM == 1.0."""
+    from comic_loc_eval.artwork import compute_masked_ssim, srgb_to_cielab
+
+    # Negative float sRGB must clip cleanly without producing NaN
+    lab = srgb_to_cielab(np.array([[[-5.0, 260.0, 128.0]]], dtype=np.float64))
+    assert np.all(np.isfinite(lab))
+
+    orig = np.full((64, 64, 3), 240, dtype=np.uint8)
+    cand = orig.copy()
+    mask = np.zeros((64, 64), dtype=bool)
+    mask[20:44, 20:44] = True
+    cand[mask] = 0  # maximal contrast jump right up to the mask boundary
+
+    ssim = compute_masked_ssim(orig, cand, ~mask)
+    assert ssim == pytest.approx(1.0, abs=1e-9)

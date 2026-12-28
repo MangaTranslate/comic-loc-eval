@@ -143,3 +143,16 @@ def test_three_rule_ghost_detector_all_rules_and_cognate_exemption() -> None:
     )
     assert r3_dirty.is_ghost and r3_dirty.rule3_stroke_residue
     assert r3_dirty.stroke_residue_score > 0.9
+
+
+def test_rule1_halfwidth_katakana_cjk_ext_and_cognate_underscore() -> None:
+    from comic_loc_eval.ocr_ghost import detect_exclusive_source_scripts, normalize_for_cognate_check
+
+    # Half-width Katakana (U+FF76) and CJK Ext B (U+20000) / Compatibility (U+F900)
+    assert "katakana" in detect_exclusive_source_scripts("boom ｶﾀｶﾅ", source_lang="ja", target_lang="en")
+    assert "cjk_han" in detect_exclusive_source_scripts("test \U00020000", source_lang="zh", target_lang="en")
+    assert "cjk_han" in detect_exclusive_source_scripts("test \uF900", source_lang="ja", target_lang="en")
+    # Underscore stripped while Hangul Jamo preserved (NFKC maps compat Jamo to conjoining Jamo)
+    assert normalize_for_cognate_check("OK_!") == "ok"
+    assert normalize_for_cognate_check("\u1100\u1102") == "\u1100\u1102"
+    assert normalize_for_cognate_check("\u3131") == "\u1100"

@@ -13,7 +13,11 @@ import numpy as np
 from comic_loc_eval.docv5 import TextDirection
 
 _WHITESPACE_RE = re.compile(r"\s+")
-_PUNCT_STRIP_RE = re.compile(r"[^\w\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]+", re.UNICODE)
+_PUNCT_STRIP_RE = re.compile(
+    r"(?:[^\w\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u3400-\u9FFF\uAC00-\uD7AF"
+    r"\uF900-\uFAFF\uFF65-\uFF9F\U00020000-\U000323AF]|_)+",
+    re.UNICODE,
+)
 
 
 def normalize_ocr_text(text: str, *, strip_whitespace: bool = False, lowercase: bool = False) -> str:
@@ -69,10 +73,14 @@ def is_cjk_or_kana_char(ch: str) -> bool:
     return (
         0x3040 <= cp <= 0x309F  # Hiragana
         or 0x30A0 <= cp <= 0x30FF  # Katakana
+        or 0xFF65 <= cp <= 0xFF9F  # Half-width Katakana
         or 0x3400 <= cp <= 0x4DBF  # CJK Ext A
         or 0x4E00 <= cp <= 0x9FFF  # CJK Unified
+        or 0xF900 <= cp <= 0xFAFF  # CJK Compatibility Ideographs
+        or 0x20000 <= cp <= 0x323AF  # CJK Ext B-I
         or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
         or 0x1100 <= cp <= 0x11FF  # Hangul Jamo
+        or 0x3130 <= cp <= 0x318F  # Hangul Compatibility Jamo
     )
 
 
@@ -205,14 +213,17 @@ def detect_exclusive_source_scripts(
         if src == "ja" and tgt != "ja":
             if 0x3040 <= cp <= 0x309F:
                 found.add("hiragana")
-            elif 0x30A0 <= cp <= 0x30FF:
+            elif 0x30A0 <= cp <= 0x30FF or 0xFF65 <= cp <= 0xFF9F:
                 found.add("katakana")
         if src == "ko" and tgt != "ko" and (
             0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F
         ):
             found.add("hangul")
         if src in ("zh", "ja") and tgt not in ("zh", "ja") and (
-            0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF
+            0x4E00 <= cp <= 0x9FFF
+            or 0x3400 <= cp <= 0x4DBF
+            or 0xF900 <= cp <= 0xFAFF
+            or 0x20000 <= cp <= 0x323AF
         ):
             found.add("cjk_han")
     return sorted(found)

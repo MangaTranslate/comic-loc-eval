@@ -20,11 +20,11 @@ It requires **zero proprietary API keys, zero accounts, and zero network access*
    - Exact polygon intersection/IoU (Sutherland–Hodgman clipping) and 1:1 maximum-weight bipartite matching via `scipy.optimize.linear_sum_assignment`.
    - Computes Precision, Recall, F1, Missed-Text Rate, Split/Merge Error Rates, Reading-Order Kendall-$\tau$ & pairwise agreement, and Protected-Region Violation Rate.
 3. **Vertical-CJK-Aware OCR & Three-Rule Residual Source-Text Ghost Detector (`comic_loc_eval.ocr_ghost`)**:
-   - Unicode NFC normalized Character Error Rate (CER) and Word Error Rate (WER) with an explicit `VerticalOcrGuard` preventing horizontal-only OCR misconfiguration on `vertical-rl` blocks.
-   - **Three-Rule Ghost Classifier**: (i) source-exclusive Unicode script leakage (Hiragana/Katakana/Hangul), (ii) asymmetric source-vs-target similarity dominance gated by `norm(s) != norm(t)` so cross-lingual cognates like `"OK!"` are never falsely penalized, and (iii) uncovered source-mask stroke-residue pixel correlation.
+   - Unicode NFC normalized Character Error Rate (CER) and Word Error Rate (WER) with an explicit `VerticalOcrGuard` preventing horizontal-only OCR misconfiguration on `vertical-rl` / `vertical-lr` blocks.
+   - **Three-Rule Ghost Classifier**: (i) source-exclusive Unicode script leakage (Hiragana, Katakana incl. half-width, Hangul, and CJK Han incl. Compatibility & Ext B–I), (ii) asymmetric source-vs-target similarity dominance gated by `norm(s) != norm(t)` so cross-lingual cognates like `"OK!"` are never falsely penalized, and (iii) optional uncovered source-mask stroke-residue pixel correlation (Python API hook).
 4. **Dual Raw & Composited Unmasked Artwork Fidelity (`comic_loc_eval.artwork`)**:
-   - Exact rasterization of `inpaint_polygons` into dilated text masks, unmasked background regions, and mask-adjacent ring bands.
-   - Computes **Bit-Exact Unmasked Pixel Integrity** under lossless PNG/RGBA export, CIELAB $\Delta E$ (D65 CIE76) changed-pixel ratio and max drift, PSNR, Gaussian-windowed SSIM (Wang et al., 2004), and optional local ring-LPIPS across *both* raw and final composited outputs.
+   - Exact rasterization of `inpaint_polygons` into `4 px`-dilated text masks, unmasked background regions, and `12 px` mask-adjacent ring bands.
+   - Computes **Bit-Exact Unmasked Pixel Integrity** under lossless PNG/RGBA export, CIELAB $\Delta E^*_{ab}$ (D65 CIE76, default $\tau = 2.0$) changed-pixel ratio and max drift, PSNR, eroded-interior Gaussian-windowed RGB 3-channel mean SSIM (Wang et al., 2004), and optional local ring-LPIPS across *both* raw and final composited outputs.
 5. **Translation Adequacy, 12-Code Taxonomy & Work-Clustered Paired Bootstrap (`comic_loc_eval.metrics`)**:
    - Glossary consistency scoring, optional COMET integration hook, mutually exclusive 12-code root-cause failure taxonomy (`D1`, `D2`, `R1`, `T1`–`T3`, `E1`–`E2`, `S1`, `L1`, `P1`, `O`), strict all-page Zero-Edit Acceptance Rate (counting crashes/timeouts as `0`), and deterministic seeded **work-level clustered paired bootstrap** (`B = 10,000` default in CLI, 95% CI + two-sided paired $p$-value).
 6. **Offline Directory & Optional Generic MCP Runners (`comic_loc_eval.runners`)**:
@@ -83,13 +83,15 @@ comic-loc-eval bootstrap-compare \
   --seed 42
 ```
 
-### 4. Optional: Benchmark Any MCP `2025-11-25` Document v5 Endpoint
+### 4. Optional: Benchmark a Single-Step MCP `2025-11-25` Document v5 Reference Server
+
+> **Protocol Scope Note:** The built-in `run-mcp` CLI adapter implements a simplified single-step JSON-RPC 2.0 Streamable HTTP reference flow (passing `image_base64` directly to `submit_translation`, supporting both JSON and `text/event-stream` SSE responses). To benchmark hosted two-step presigned-object-storage endpoints such as `https://www.mangatranslate.com/api/v3/mcp` (`prepare_uploads` → direct `PUT` → `submit_translation`), use a `prepare_uploads`-capable MCP client or the companion `manga-ocr-bench/benchmarks/run_mangatranslate_api.py` runner and evaluate outputs offline via `eval-dir`.
 
 ```bash
 comic-loc-eval run-mcp \
   --gt ./gt_docv5 \
   --gt-images ./gt_images \
-  --mcp-url https://www.mangatranslate.com/api/v3/mcp \
+  --mcp-url https://your-mcp-reference-server.example/mcp \
   --target-lang en \
   --out ./mcp_report.json
 ```

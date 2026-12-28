@@ -18,9 +18,10 @@ from comic_loc_eval.metrics import (
 )
 from comic_loc_eval.ocr_ghost import (
     compute_cer,
-    compute_corpus_cer,
     compute_wer,
     evaluate_three_rule_ghost,
+    levenshtein_distance,
+    normalize_ocr_text,
 )
 from comic_loc_eval.runners.base import (
     BenchmarkReport,
@@ -160,8 +161,11 @@ def evaluate_page_prediction(
             "protected_region_violation_rate": round(det.protected_region_violation_rate, 6),
         }
 
-        target_lang = prediction.pred_doc.target_lang or gt_doc.target_lang or "en"
-        cer_pairs: list[tuple[str, str]] = []
+        # Authoritative target language comes strictly from GT (never let predictions disable Rule 1)
+        target_lang = (gt_doc.target_lang or "en").strip() or "en"
+        target_lang_lower = target_lang.lower()
+        target_lang_base = target_lang_lower.split("-")[0].split("_")[0]
+        cer_entries: list[tuple[str, str, bool]] = []
         wer_scores: list[float] = []
         ghost_hits = 0
         matched_sources: list[str] = []
@@ -170,9 +174,18 @@ def evaluate_page_prediction(
         for m in det.matches:
             gb = gt_doc.blocks[m.gt_index]
             pb = prediction.pred_doc.blocks[m.pred_index]
-            ref_text = gb.text.reference_en or gb.text.translated or gb.text.source
+            ref_map_norm = {k.strip().lower(): v for k, v in gb.text.references.items()}
+            ref_from_map = ref_map_norm.get(target_lang_lower)
+            if ref_from_map is None:
+                ref_from_map = ref_map_norm.get(target_lang_base)
+            ref_text = (
+                ref_from_map
+                if ref_from_map is not None
+                else (gb.text.reference_en or gb.text.translated or gb.text.source)
+            )
             pred_text = pb.text.translated if pb.text.translated is not None else pb.text.source
-            cer_pairs.append((pred_text, ref_text))
+            is_vert = gb.direction in ("vertical-rl", "vertical-lr")
+            cer_entries.append((pred_text, ref_text, is_vert))
             wer_scores.append(compute_wer(pred_text, ref_text))
             matched_sources.append(gb.text.source)
             matched_targets.append(pred_text)
@@ -187,11 +200,22 @@ def evaluate_page_prediction(
             if ghost.is_ghost:
                 ghost_hits += 1
 
-        any_vertical = any(
-            gt_doc.blocks[m.gt_index].direction in ("vertical-rl", "vertical-lr")
-            for m in det.matches
+        # Compute length-weighted corpus CER honoring per-block vertical_cjk so horizontal
+        # blocks never lose spaces when mixed with vertical blocks on the same page.
+        total_edits = 0
+        total_chars = 0
+        block_cers: list[float] = []
+        for h, r, is_vert in cer_entries:
+            nh = normalize_ocr_text(h, strip_whitespace=is_vert)
+            nr = normalize_ocr_text(r, strip_whitespace=is_vert)
+            total_edits += levenshtein_distance(list(nh), list(nr))
+            total_chars += len(nr)
+            block_cers.append(round(compute_cer(h, r, vertical_cjk=is_vert), 6))
+        corpus_cer = (
+            (total_edits / total_chars)
+            if total_chars > 0
+            else (0.0 if total_edits == 0 else 1.0)
         )
-        corpus_cer = compute_corpus_cer(cer_pairs, vertical_cjk=any_vertical) if cer_pairs else 0.0
         mean_wer = (sum(wer_scores) / len(wer_scores)) if wer_scores else 0.0
         ghost_rate = (ghost_hits / len(det.matches)) if det.matches else 0.0
         ocr_dict = {
@@ -200,18 +224,7 @@ def evaluate_page_prediction(
             "render_wer": round(mean_wer, 6),
             "ghost_count": ghost_hits,
             "ghost_rate": round(ghost_rate, 6),
-            "block_cers": [
-                round(
-                    compute_cer(
-                        h,
-                        r,
-                        vertical_cjk=gt_doc.blocks[m.gt_index].direction
-                        in ("vertical-rl", "vertical-lr"),
-                    ),
-                    6,
-                )
-                for m, (h, r) in zip(det.matches, cer_pairs, strict=True)
-            ],
+            "block_cers": block_cers,
         }
 
         gloss = evaluate_glossary_adherence(matched_sources, matched_targets, gt_doc.glossary)
@@ -241,56 +254,67 @@ def evaluate_page_prediction(
             failure_code = FailureCode.T2
 
     # 2. Unmasked Artwork Fidelity (Dual Composited + Optional Raw)
-    if source_image_path is not None and source_image_path.is_file() and prediction.composited_rgb is not None:
-        orig_rgb = load_rgb_image(source_image_path)
-        dual = evaluate_dual_artwork_fidelity(
-            orig_rgb,
-            prediction.composited_rgb,
-            doc=gt_doc,
-            raw_rgb=prediction.raw_rgb,
-            delta_e_threshold=delta_e_threshold,
-        )
-        comp = dual.composited
-        art_dict = {
-            "composited": {
-                "unmasked_pixel_count": comp.unmasked_pixel_count,
-                "bit_exact_ratio": round(comp.bit_exact_ratio, 6),
-                "is_bit_exact": comp.is_bit_exact,
-                "changed_pixel_ratio": round(comp.changed_pixel_ratio, 6),
-                "mean_delta_e": round(comp.mean_delta_e, 6),
-                "max_delta_e": round(comp.max_delta_e, 6),
-                "psnr_db": _safe_float(comp.psnr_db),
-                "ssim": round(comp.ssim, 6),
-                "ring_mean_delta_e": round(comp.ring_mean_delta_e, 6),
-                "ring_lpips": comp.ring_lpips,
-            },
-            "raw": (
-                {
-                    "unmasked_pixel_count": dual.raw.unmasked_pixel_count,
-                    "bit_exact_ratio": round(dual.raw.bit_exact_ratio, 6),
-                    "is_bit_exact": dual.raw.is_bit_exact,
-                    "changed_pixel_ratio": round(dual.raw.changed_pixel_ratio, 6),
-                    "mean_delta_e": round(dual.raw.mean_delta_e, 6),
-                    "max_delta_e": round(dual.raw.max_delta_e, 6),
-                    "psnr_db": _safe_float(dual.raw.psnr_db),
-                    "ssim": round(dual.raw.ssim, 6),
-                    "ring_mean_delta_e": round(dual.raw.ring_mean_delta_e, 6),
-                    "ring_lpips": dual.raw.ring_lpips,
-                }
-                if dual.raw is not None
-                else None
-            ),
-        }
-        if failure_code is None and comp.ssim < min_ssim_for_accept:
-            failure_code = FailureCode.E2
+    page_status = "ok"
+    page_err: str | None = None
+    if source_image_path is not None and source_image_path.is_file():
+        if prediction.composited_rgb is None:
+            page_status = "missing_image"
+            page_err = f"Source image present for '{gt_doc.page_id}' but predicted image is missing"
+            if failure_code is None:
+                failure_code = FailureCode.O
+        else:
+            orig_rgb = load_rgb_image(source_image_path)
+            dual = evaluate_dual_artwork_fidelity(
+                orig_rgb,
+                prediction.composited_rgb,
+                doc=gt_doc,
+                raw_rgb=prediction.raw_rgb,
+                delta_e_threshold=delta_e_threshold,
+            )
+            comp = dual.composited
+            art_dict = {
+                "composited": {
+                    "unmasked_pixel_count": comp.unmasked_pixel_count,
+                    "ring_pixel_count": comp.ring_pixel_count,
+                    "bit_exact_ratio": round(comp.bit_exact_ratio, 6),
+                    "is_bit_exact": comp.is_bit_exact,
+                    "changed_pixel_ratio": round(comp.changed_pixel_ratio, 6),
+                    "mean_delta_e": round(comp.mean_delta_e, 6),
+                    "max_delta_e": round(comp.max_delta_e, 6),
+                    "psnr_db": _safe_float(comp.psnr_db),
+                    "ssim": round(comp.ssim, 6),
+                    "ring_mean_delta_e": round(comp.ring_mean_delta_e, 6),
+                    "ring_lpips": comp.ring_lpips,
+                },
+                "raw": (
+                    {
+                        "unmasked_pixel_count": dual.raw.unmasked_pixel_count,
+                        "ring_pixel_count": dual.raw.ring_pixel_count,
+                        "bit_exact_ratio": round(dual.raw.bit_exact_ratio, 6),
+                        "is_bit_exact": dual.raw.is_bit_exact,
+                        "changed_pixel_ratio": round(dual.raw.changed_pixel_ratio, 6),
+                        "mean_delta_e": round(dual.raw.mean_delta_e, 6),
+                        "max_delta_e": round(dual.raw.max_delta_e, 6),
+                        "psnr_db": _safe_float(dual.raw.psnr_db),
+                        "ssim": round(dual.raw.ssim, 6),
+                        "ring_mean_delta_e": round(dual.raw.ring_mean_delta_e, 6),
+                        "ring_lpips": dual.raw.ring_lpips,
+                    }
+                    if dual.raw is not None
+                    else None
+                ),
+            }
+            if failure_code is None and comp.ssim < min_ssim_for_accept:
+                failure_code = FailureCode.E2
 
-    zero_edit_accept = failure_code is None
+    zero_edit_accept = (failure_code is None) and (page_status == "ok")
     return PageEvaluationResult(
         page_id=gt_doc.page_id,
         work_id=work_id,
-        status="ok",
+        status=page_status,
         zero_edit_accept=zero_edit_accept,
         primary_failure_code=failure_code.value if failure_code is not None else None,
+        error_message=page_err,
         detection=det_dict,
         ocr_and_ghost=ocr_dict,
         glossary=gloss_dict,

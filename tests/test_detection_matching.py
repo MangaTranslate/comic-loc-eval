@@ -107,3 +107,10 @@ def test_hungarian_maximizes_valid_match_cardinality_before_raw_iou() -> None:
     assert m.true_positives == 2
     assert m.recall == 1.0
     assert m.precision == 1.0
+
+
+def test_reading_order_returns_none_when_fewer_than_two_comparable_pairs() -> None:
+    """Single-block pages and all-tied orders return (None, None) rather than inflating averages."""
+    assert compute_reading_order_metrics([], []) == (None, None)
+    assert compute_reading_order_metrics([0], [0]) == (None, None)
+    assert compute_reading_order_metrics([1, 1], [0, 1]) == (None, None)

@@ -202,10 +202,15 @@ class DetectionMetrics:
 def compute_reading_order_metrics(
     gt_orders: Sequence[int], pred_orders: Sequence[int]
 ) -> tuple[float | None, float | None]:
-    """Computes pairwise reading-order agreement `[0, 1]` and Kendall's tau `[-1, 1]`."""
+    """Computes pairwise reading-order agreement `[0, 1]` and Kendall's tau `[-1, 1]`.
+
+    Returns `(None, None)` when fewer than two blocks are matched or no strictly ordered
+    reference pairs exist, matching `manga-ocr-bench` semantics so single-block pages do
+    not artificially inflate macro reading-order averages.
+    """
     n = len(gt_orders)
     if n < 2:
-        return (1.0, 1.0) if n == 1 else (None, None)
+        return (None, None)
     concordant = 0
     discordant = 0
     comparable = 0
@@ -221,7 +226,7 @@ def compute_reading_order_metrics(
             elif dg * dp < 0:
                 discordant += 1
     if comparable == 0:
-        return (1.0, 1.0)
+        return (None, None)
     pairwise = concordant / comparable
     tau = (concordant - discordant) / comparable
     return (pairwise, tau)

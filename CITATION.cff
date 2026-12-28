@@ -3,13 +3,15 @@ message: "If you use comic-loc-eval in academic or industrial research, please c
 type: software
 title: "comic-loc-eval: A Standalone Evaluation and Validation Toolkit for Multimodal Comic and Manga Localization"
 version: 0.1.0
-date-released: "2026-12-27"
+date-released: "2026-12-28"
+doi: "10.5281/zenodo.25723376"
 license: MIT
 repository-code: "https://github.com/MangaTranslate/comic-loc-eval"
 url: "https://www.mangatranslate.com"
 authors:
   - family-names: "Lin"
     given-names: "Ethan"
+    orcid: "https://orcid.org/0009-0006-2028-2289"
     affiliation: "Principal Systems Engineer, Ficory LLC (MangaTranslate Research)"
     email: "hello@mangatranslate.com"
     website: "https://www.mangatranslate.com"
@@ -32,6 +34,19 @@ keywords:
   - reproducible benchmarking
   - document v5
   - model context protocol
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25723376"
+    description: "Zenodo Version DOI for comic-loc-eval v0.1.0"
+  - type: doi
+    value: "10.5281/zenodo.25723375"
+    description: "Zenodo Concept DOI (resolves to all versions of comic-loc-eval)"
+  - type: doi
+    value: "10.5281/zenodo.25724001"
+    description: "Companion Preprint: ComicTrans-Open v1.0.0"
+  - type: doi
+    value: "10.5281/zenodo.25723340"
+    description: "Companion Benchmark Dataset: Manga-OCR-Bench v3.3.0"
 contact:
   - name: "MangaTranslate Research"
     email: "hello@mangatranslate.com"

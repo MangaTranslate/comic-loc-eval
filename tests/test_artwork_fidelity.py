@@ -131,3 +131,12 @@ def test_masked_ssim_erodes_interior_to_eliminate_gaussian_bleed_and_srgb_clips(
 
     ssim = compute_masked_ssim(orig, cand, ~mask)
     assert ssim == pytest.approx(1.0, abs=1e-9)
+
+    # Tiny LPIPS ring padding must use constant zeros (not edge-replication amplifying 1px diffs)
+    from comic_loc_eval.artwork import _pad_min_size
+
+    tiny = np.full((3, 3, 3), 200, dtype=np.uint8)
+    padded = _pad_min_size(tiny, min_dim=32)
+    assert padded.shape == (32, 32, 3)
+    assert np.all(padded[:3, :3] == 200)
+    assert np.all(padded[3:, :] == 0) and np.all(padded[:, 3:] == 0)

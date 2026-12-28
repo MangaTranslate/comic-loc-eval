@@ -180,7 +180,8 @@ def _pad_min_size(arr: np.ndarray, min_dim: int = 32) -> np.ndarray:
     pad_w = max(0, min_dim - w)
     if pad_h == 0 and pad_w == 0:
         return arr
-    return np.pad(arr, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+    # Constant zero padding keeps out-of-crop regions identical without amplifying 1px edge diffs.
+    return np.pad(arr, ((0, pad_h), (0, pad_w), (0, 0)), mode="constant", constant_values=0)
 
 
 def _default_optional_lpips(

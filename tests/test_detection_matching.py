@@ -121,8 +121,27 @@ def test_reading_order_returns_none_when_fewer_than_two_comparable_pairs() -> No
 
 def test_concave_pentagon_vs_square_iou_is_exact_075() -> None:
     """Supersampled half-open grid prevents +28% PIL rounding error on concave polygons."""
+    from comic_loc_eval.detection import evaluate_detection_blocks
+    from comic_loc_eval.docv5 import BlockGeometry, DocumentBlock
+
     concave = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (5.0, 5.0), (0.0, 10.0)]
     square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
     assert polygon_area(concave) == pytest.approx(75.0)
     assert polygon_intersection_area(concave, square) == pytest.approx(75.0, abs=1.0)
     assert polygon_iou(concave, square) == pytest.approx(0.75, abs=0.02)
+
+    # Skinny 1.2px x 600px concave L-shape: evaluate_detection_blocks and polygon_iou must agree 1:1
+    skinny_l = [
+        (0.0, 0.0),
+        (1.2, 0.0),
+        (1.2, 598.8),
+        (20.0, 598.8),
+        (20.0, 600.0),
+        (0.0, 600.0),
+    ]
+    direct_iou = polygon_iou(skinny_l, skinny_l)
+    assert direct_iou == pytest.approx(1.0)
+    blk = DocumentBlock(id="b_l", geometry=BlockGeometry(polygon=[[x, y] for x, y in skinny_l]))
+    det = evaluate_detection_blocks([blk], [blk], iou_threshold=0.5)
+    assert det.true_positives == 1
+    assert det.matches[0].iou == pytest.approx(direct_iou)

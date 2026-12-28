@@ -189,24 +189,35 @@ def polygon_intersection_area(poly_a: Sequence[Point2D], poly_b: Sequence[Point2
     return _raster_intersection_area(poly_a, poly_b)
 
 
-def polygon_iou(poly_a: Sequence[Point2D], poly_b: Sequence[Point2D]) -> float:
-    """Computes Intersection-over-Union (IoU) in `[0.0, 1.0]` for two 2D polygons."""
+def _polygon_pair_areas(
+    poly_a: Sequence[Point2D], poly_b: Sequence[Point2D]
+) -> tuple[float, float, float]:
+    """Computes consistent `(area_a, area_b, inter_area)` for both convex and concave polygon pairs.
+
+    Uses exact analytical areas + Sutherland–Hodgman clipping for convex pairs, and shared-grid
+    `_raster_pair_areas` when either polygon is concave so IoU and overlap ratios stay unified.
+    """
     if len(poly_a) < 3 or len(poly_b) < 3:
-        return 0.0
+        return (0.0, 0.0, 0.0)
     ax0, ay0, ax1, ay1 = _bbox(poly_a)
     bx0, by0, bx1, by1 = _bbox(poly_b)
     if ax1 <= bx0 or bx1 <= ax0 or ay1 <= by0 or by1 <= ay0:
-        return 0.0
+        return (polygon_area(poly_a), polygon_area(poly_b), 0.0)
     if is_convex_polygon(poly_a) and is_convex_polygon(poly_b):
         area_a = polygon_area(poly_a)
         area_b = polygon_area(poly_b)
         if area_a <= 0.0 or area_b <= 0.0:
-            return 0.0
+            return (area_a, area_b, 0.0)
         inter = polygon_intersection_area(poly_a, poly_b)
-    else:
-        area_a, area_b, inter = _raster_pair_areas(poly_a, poly_b)
-        if area_a <= 0.0 or area_b <= 0.0:
-            return 0.0
+        return (area_a, area_b, min(inter, area_a, area_b))
+    return _raster_pair_areas(poly_a, poly_b)
+
+
+def polygon_iou(poly_a: Sequence[Point2D], poly_b: Sequence[Point2D]) -> float:
+    """Computes Intersection-over-Union (IoU) in `[0.0, 1.0]` for two 2D polygons."""
+    area_a, area_b, inter = _polygon_pair_areas(poly_a, poly_b)
+    if area_a <= 0.0 or area_b <= 0.0:
+        return 0.0
     union = area_a + area_b - inter
     if union <= 0.0:
         return 0.0
@@ -294,16 +305,19 @@ def evaluate_detection_blocks(
     pred_polys: list[Polygon] = [b.geometry.as_polygon_tuples() for b in pred_blocks]
 
     iou_mat = np.zeros((n_gt, n_pred), dtype=np.float64)
-    inter_mat = np.zeros((n_gt, n_pred), dtype=np.float64)
-    gt_areas = np.array([polygon_area(p) for p in gt_polys], dtype=np.float64)
-    pred_areas = np.array([polygon_area(p) for p in pred_polys], dtype=np.float64)
+    overlap_mat = np.zeros((n_gt, n_pred), dtype=np.float64)
 
     for i, gp in enumerate(gt_polys):
         for j, pp in enumerate(pred_polys):
-            inter = polygon_intersection_area(gp, pp)
-            inter_mat[i, j] = inter
-            union = gt_areas[i] + pred_areas[j] - inter
-            iou_mat[i, j] = (inter / union) if union > 0.0 else 0.0
+            area_a, area_b, inter = _polygon_pair_areas(gp, pp)
+            if area_a <= 0.0 or area_b <= 0.0:
+                continue
+            union = area_a + area_b - inter
+            if union > 0.0:
+                iou_mat[i, j] = max(0.0, min(1.0, inter / union))
+            min_area = min(area_a, area_b)
+            if min_area > 0.0:
+                overlap_mat[i, j] = max(0.0, min(1.0, inter / min_area))
 
     matches: list[BlockMatch] = []
     if n_gt > 0 and n_pred > 0:
@@ -335,13 +349,8 @@ def evaluate_detection_blocks(
     # Split error: a single GT block significantly overlapped by >=2 distinct predictions.
     split_count = 0
     for i in range(n_gt):
-        if gt_areas[i] <= 0.0:
-            continue
         covering_preds = [
-            j
-            for j in range(n_pred)
-            if pred_areas[j] > 0.0
-            and (inter_mat[i, j] / min(gt_areas[i], pred_areas[j])) >= overlap_split_merge_threshold
+            j for j in range(n_pred) if overlap_mat[i, j] >= overlap_split_merge_threshold
         ]
         if len(covering_preds) >= 2:
             split_count += 1
@@ -349,13 +358,8 @@ def evaluate_detection_blocks(
     # Merge error: a single predicted block significantly overlapping >=2 distinct GT blocks.
     merge_count = 0
     for j in range(n_pred):
-        if pred_areas[j] <= 0.0:
-            continue
         covered_gts = [
-            i
-            for i in range(n_gt)
-            if gt_areas[i] > 0.0
-            and (inter_mat[i, j] / min(gt_areas[i], pred_areas[j])) >= overlap_split_merge_threshold
+            i for i in range(n_gt) if overlap_mat[i, j] >= overlap_split_merge_threshold
         ]
         if len(covered_gts) >= 2:
             merge_count += 1

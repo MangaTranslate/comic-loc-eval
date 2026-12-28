@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -55,19 +57,61 @@ class GlossaryScore:
     missed_terms: list[str] = field(default_factory=list)
 
 
+def _is_unspaced_script_char(ch: str) -> bool:
+    """Returns True for unspaced East/Southeast Asian scripts where word boundaries are not whitespace."""
+    cp = ord(ch)
+    return (
+        0x3040 <= cp <= 0x309F  # Hiragana
+        or 0x30A0 <= cp <= 0x30FF  # Katakana
+        or 0xFF65 <= cp <= 0xFF9F  # Half-width Katakana
+        or 0x3400 <= cp <= 0x4DBF  # CJK Ext A
+        or 0x4E00 <= cp <= 0x9FFF  # CJK Unified
+        or 0xF900 <= cp <= 0xFAFF  # CJK Compatibility Ideographs
+        or 0x20000 <= cp <= 0x323AF  # CJK Ext B-I
+        or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
+        or 0x1100 <= cp <= 0x11FF  # Hangul Jamo
+        or 0x3130 <= cp <= 0x318F  # Hangul Compatibility Jamo
+        or 0x0E00 <= cp <= 0x0E7F  # Thai
+        or 0x0E80 <= cp <= 0x0EFF  # Lao
+        or 0x1000 <= cp <= 0x109F  # Myanmar
+        or 0x1780 <= cp <= 0x17FF  # Khmer
+    )
+
+
+def _is_spaced_word_char(ch: str) -> bool:
+    return ch.isalnum() and not _is_unspaced_script_char(ch)
+
+
 def _term_matches(term: str, text: str, *, case_sensitive: bool) -> bool:
-    """Matches glossary terms using ASCII word boundaries for Latin terms to avoid substring false hits."""
+    """Matches glossary terms using spaced-script word boundaries (Latin/Greek/Cyrillic/digits).
+
+    Supports mixed Latin+CJK manga terms (e.g., 'S級', 'AI翻訳', 'HP', 'SSR') inside unspaced
+    East Asian dialogue while blocking false Latin/numeric substring hits (e.g., 'AI' in 'WAIT',
+    'café' in 'cafés', 'C++' in 'C++20', 'Mr.' in 'Mr.s').
+    """
     if not term or not text:
         return False
-    is_ascii_word = term.isascii() and (term[0].isalnum() or term[-1].isalnum())
-    if is_ascii_word:
-        prefix = r"(?<![A-Za-z0-9_])" if term[0].isalnum() else ""
-        suffix = r"(?![A-Za-z0-9_])" if term[-1].isalnum() else ""
-        flags = 0 if case_sensitive else re.IGNORECASE
-        return re.search(prefix + re.escape(term) + suffix, text, flags=flags) is not None
-    if case_sensitive:
-        return term in text
-    return term.casefold() in text.casefold()
+    norm_term = unicodedata.normalize("NFC", term)
+    norm_text = unicodedata.normalize("NFC", text)
+    lead_spaced = _is_spaced_word_char(norm_term[0])
+    trail_spaced = _is_spaced_word_char(norm_term[-1]) or (
+        not norm_term[-1].isalnum()
+        and not _is_unspaced_script_char(norm_term[-1])
+        and any(_is_spaced_word_char(ch) for ch in norm_term)
+    )
+    if not (lead_spaced or trail_spaced):
+        if case_sensitive:
+            return norm_term in norm_text
+        return norm_term.casefold() in norm_text.casefold()
+
+    flags = re.UNICODE | (0 if case_sensitive else re.IGNORECASE)
+    for m in re.finditer(re.escape(norm_term), norm_text, flags=flags):
+        if lead_spaced and m.start() > 0 and _is_spaced_word_char(norm_text[m.start() - 1]):
+            continue
+        if trail_spaced and m.end() < len(norm_text) and _is_spaced_word_char(norm_text[m.end()]):
+            continue
+        return True
+    return False
 
 
 def evaluate_glossary_adherence(
@@ -252,7 +296,14 @@ def paired_cluster_bootstrap(
 
     grouped: dict[str, list[tuple[float, float]]] = defaultdict(list)
     for sa, sb, cid in zip(scores_a, scores_b, clusters_list, strict=True):
-        grouped[cid].append((float(sa), float(sb)))
+        fa = float(sa)
+        fb = float(sb)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            raise ValueError(
+                "paired_cluster_bootstrap requires finite scores (got NaN or Inf); "
+                "filter or cap non-finite metrics such as lossless PSNR=inf before bootstrapping"
+            )
+        grouped[cid].append((fa, fb))
 
     cluster_keys = sorted(grouped.keys())
     n_clusters = len(cluster_keys)

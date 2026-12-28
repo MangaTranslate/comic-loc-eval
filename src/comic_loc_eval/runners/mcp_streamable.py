@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import time
+import uuid
 from io import BytesIO
 from typing import Any
 from urllib.parse import urlsplit
@@ -18,7 +20,7 @@ from comic_loc_eval.docv5 import DocumentV5, validate_document_v5
 from comic_loc_eval.runners.base import PagePrediction
 
 MCP_PROTOCOL_VERSION = "2025-11-25"
-MAX_MCP_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MiB bounded JSON/image cap
+MAX_MCP_RESPONSE_BYTES = 17 * 1024 * 1024  # 17 MiB bounded JSON/image cap matching /api/v3/mcp
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
 _TERMINAL_TASK_STATUSES: frozenset[str] = frozenset(
     {
@@ -59,7 +61,9 @@ def _parse_sse_jsonrpc(raw_bytes: bytes, *, expected_id: int) -> dict[str, Any]:
 
     for line in text.splitlines():
         if line.startswith("data:"):
-            data_lines.append(line[5:].lstrip())
+            # WHATWG SSE spec: strip at most ONE leading U+0020 space after "data:"
+            after = line[5:]
+            data_lines.append(after[1:] if after.startswith(" ") else after)
         elif not line.strip():
             obj = _flush()
             if obj is not None:
@@ -177,6 +181,54 @@ class McpStreamableClient:
                 ) from exc
         raise McpClientError(f"MCP server returned HTTP {last_status} for '{method}'")
 
+    def put_presigned(
+        self,
+        url: str,
+        *,
+        data: bytes,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        """Uploads raw bytes directly to a presigned object-storage URL without any Authorization header."""
+        cleaned_url = _validate_mcp_url(url)
+        safe_headers = {
+            k: v for k, v in (headers or {}).items() if k.lower() != "authorization"
+        }
+        req = self._client.build_request("PUT", cleaned_url, content=data, headers=safe_headers)
+        req.headers.pop("authorization", None)
+        try:
+            resp = self._client.send(req, follow_redirects=False)
+        except httpx.HTTPError as exc:
+            raise McpClientError(
+                f"Presigned PUT transport error: {type(exc).__name__}"
+            ) from exc
+        if resp.status_code >= 300:
+            raise McpClientError(f"Presigned PUT returned HTTP {resp.status_code}")
+
+    def get_presigned(self, url: str) -> bytes:
+        """Downloads bounded bytes from a presigned download URL without any Authorization header."""
+        cleaned_url = _validate_mcp_url(url)
+        req = self._client.build_request("GET", cleaned_url)
+        req.headers.pop("authorization", None)
+        try:
+            resp = self._client.send(req, stream=True, follow_redirects=False)
+            try:
+                if resp.status_code >= 300:
+                    raise McpClientError(f"Presigned GET returned HTTP {resp.status_code}")
+                buf = bytearray()
+                for chunk in resp.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > MAX_MCP_RESPONSE_BYTES:
+                        raise McpClientError("Presigned GET exceeded maximum allowed byte size")
+                return bytes(buf)
+            finally:
+                resp.close()
+        except McpClientError:
+            raise
+        except httpx.HTTPError as exc:
+            raise McpClientError(
+                f"Presigned GET transport error: {type(exc).__name__}"
+            ) from exc
+
     def send_notification(self, method: str, params: dict[str, Any] | None = None) -> None:
         """Sends a JSON-RPC 2.0 notification (no `id` field, e.g., `notifications/initialized`)."""
         payload: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -255,8 +307,28 @@ class McpStreamableClient:
         return res
 
 
+def _unwrap_data(payload: dict[str, Any]) -> dict[str, Any]:
+    """Unwraps MCP `/api/v3/mcp` `{status, data: {...}}` envelopes while accepting flat dicts."""
+    data = payload.get("data")
+    return data if isinstance(data, dict) else payload
+
+
+def _guess_content_type(path: Any) -> str:
+    suffix = str(getattr(path, "suffix", ".png") or ".png").lower()
+    if suffix in (".jpg", ".jpeg"):
+        return "image/jpeg"
+    if suffix == ".webp":
+        return "image/webp"
+    return "image/png"
+
+
 class McpStreamableBackend:
-    """EvaluationBackend adapter evaluating any Document v5 MCP (`2025-11-25`) server."""
+    """EvaluationBackend adapter evaluating any Document v5 MCP (`2025-11-25`) server.
+
+    Implements the real `/api/v3/mcp` presigned direct-upload contract:
+    `prepare_uploads` -> direct `PUT` to object storage (never sending Bearer PAT) ->
+    `submit_translation` -> poll `get_task` -> `get_page_document` + `get_image_asset`.
+    """
 
     def __init__(
         self,
@@ -275,6 +347,26 @@ class McpStreamableBackend:
     def backend_name(self) -> str:
         return f"mcp:{self._client.mcp_url}"
 
+    def _decode_image_asset(self, asset: dict[str, Any]) -> np.ndarray | None:
+        img_bytes: bytes | None = None
+        content = asset.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and isinstance(block.get("data"), str) and block["data"]:
+                    img_bytes = base64.b64decode(block["data"])
+                    break
+        if img_bytes is None:
+            data = _unwrap_data(asset)
+            b64_img = data.get("image_base64")
+            if isinstance(b64_img, str) and b64_img:
+                img_bytes = base64.b64decode(b64_img)
+            elif isinstance(data.get("download_url"), str) and data["download_url"]:
+                img_bytes = self._client.get_presigned(data["download_url"])
+        if img_bytes is None:
+            return None
+        with Image.open(BytesIO(img_bytes)) as img:
+            return np.asarray(img.convert("RGB"), dtype=np.uint8)
+
     def predict_page(
         self,
         gt_doc: DocumentV5,
@@ -282,17 +374,62 @@ class McpStreamableBackend:
     ) -> PagePrediction:
         try:
             submit_args: dict[str, Any] = {
-                "page_id": gt_doc.page_id,
-                "source_lang": gt_doc.source_lang,
-                "target_lang": self._target_lang,
+                "target_language": self._target_lang,
+                "translator": "auto",
+                "text_direction": "auto",
             }
-            if gt_doc.glossary:
-                submit_args["glossary"] = [g.model_dump() for g in gt_doc.glossary]
             if source_image_path is not None and hasattr(source_image_path, "read_bytes"):
                 raw_bytes = source_image_path.read_bytes()
-                submit_args["image_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+                filename = str(getattr(source_image_path, "name", f"{gt_doc.page_id}.png"))
+                content_type = _guess_content_type(source_image_path)
+                sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
 
-            submitted = self._client.call_tool("submit_translation", submit_args)
+                prep_raw = self._client.call_tool(
+                    "prepare_uploads",
+                    {
+                        "idempotency_key": str(uuid.uuid4()),
+                        "files": [
+                            {
+                                "filename": filename,
+                                "content_type": content_type,
+                                "size": len(raw_bytes),
+                                "content_sha256": sha256_hex,
+                            }
+                        ],
+                    },
+                )
+                prep = _unwrap_data(prep_raw)
+                upload_id = str(prep.get("upload_id") or "")
+                prep_files = prep.get("files")
+                if not upload_id or not isinstance(prep_files, list) or not prep_files:
+                    return PagePrediction(
+                        page_id=gt_doc.page_id,
+                        status="mcp_error",
+                        error_message="prepare_uploads response omitted upload_id or files",
+                    )
+                file0 = prep_files[0]
+                upload_intent = str(file0.get("upload_intent") or "")
+                upload_info = file0.get("upload") or {}
+                upload_url = str(upload_info.get("url") or "")
+                upload_headers = dict(upload_info.get("headers") or {})
+                if not upload_intent or not upload_url:
+                    return PagePrediction(
+                        page_id=gt_doc.page_id,
+                        status="mcp_error",
+                        error_message="prepare_uploads file entry omitted upload_intent or upload.url",
+                    )
+                self._client.put_presigned(upload_url, data=raw_bytes, headers=upload_headers)
+                submit_args["upload_id"] = upload_id
+                submit_args["files"] = [{"index": 0, "upload_intent": upload_intent}]
+            else:
+                submit_args["page_id"] = gt_doc.page_id
+
+            if gt_doc.glossary:
+                glossary_lines = [f"{g.source} => {g.target}" for g in gt_doc.glossary]
+                submit_args["custom_prompt"] = "Glossary:\n" + "\n".join(glossary_lines)
+
+            submitted_raw = self._client.call_tool("submit_translation", submit_args)
+            submitted = _unwrap_data(submitted_raw)
             task_id = str(submitted.get("task_id") or "")
             if not task_id:
                 return PagePrediction(
@@ -301,8 +438,10 @@ class McpStreamableBackend:
                     error_message="submit_translation response omitted task_id",
                 )
 
+            batch_id = str(submitted.get("batch_id") or "")
             image_id = str(submitted.get("image_id") or gt_doc.page_id)
             task_status = str(submitted.get("status") or "pending").lower()
+            item_status: str | None = None
             attempts = 0
             while task_status not in _TERMINAL_TASK_STATUSES:
                 if attempts >= self._max_poll_attempts:
@@ -313,35 +452,47 @@ class McpStreamableBackend:
                     )
                 if self._poll_interval > 0:
                     time.sleep(self._poll_interval)
-                task = self._client.call_tool("get_task", {"task_id": task_id})
+                task_raw = self._client.call_tool("get_task", {"task_id": task_id})
+                task = _unwrap_data(task_raw)
                 task_status = str(task.get("status") or "").lower()
-                if task.get("image_id"):
+                items = task.get("items") or task.get("images")
+                if isinstance(items, list) and items and isinstance(items[0], dict):
+                    first_item = items[0]
+                    if first_item.get("image_id"):
+                        image_id = str(first_item["image_id"])
+                    if first_item.get("batch_id"):
+                        batch_id = str(first_item["batch_id"])
+                    if first_item.get("status"):
+                        item_status = str(first_item["status"]).lower()
+                elif task.get("image_id"):
                     image_id = str(task["image_id"])
+                if task.get("batch_id") and not batch_id:
+                    batch_id = str(task["batch_id"])
                 attempts += 1
 
-            if task_status not in ("completed", "succeeded"):
+            if task_status not in ("completed", "succeeded") or item_status in ("failed", "error"):
                 return PagePrediction(
                     page_id=gt_doc.page_id,
                     status="failed",
-                    error_message=f"MCP task '{task_id}' settled with status='{task_status}'",
+                    error_message=(
+                        f"MCP task '{task_id}' settled with status='{task_status}'"
+                        + (f", item_status='{item_status}'" if item_status else "")
+                    ),
                 )
 
-            doc_payload = self._client.call_tool(
-                "get_page_document", {"task_id": task_id, "image_id": image_id}
+            doc_task_id = batch_id or task_id
+            doc_raw = self._client.call_tool(
+                "get_page_document", {"task_id": doc_task_id, "image_id": image_id}
             )
-            doc_obj = doc_payload.get("document", doc_payload)
+            doc_data = _unwrap_data(doc_raw)
+            doc_obj = doc_data.get("document", doc_data)
             pred_doc = validate_document_v5(doc_obj)
 
-            comp_rgb: np.ndarray | None = None
-            asset = self._client.call_tool(
+            asset_raw = self._client.call_tool(
                 "get_image_asset",
-                {"task_id": task_id, "image_id": image_id, "variant": "translated"},
+                {"task_id": doc_task_id, "image_id": image_id, "role": "translated"},
             )
-            b64_img = asset.get("image_base64")
-            if isinstance(b64_img, str) and b64_img:
-                decoded = base64.b64decode(b64_img)
-                with Image.open(BytesIO(decoded)) as img:
-                    comp_rgb = np.asarray(img.convert("RGB"), dtype=np.uint8)
+            comp_rgb = self._decode_image_asset(asset_raw)
 
             return PagePrediction(
                 page_id=gt_doc.page_id,

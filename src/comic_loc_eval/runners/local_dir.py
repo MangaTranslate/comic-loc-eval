@@ -97,6 +97,15 @@ class LocalDirectoryBackend:
 
         comp_rgb = load_rgb_image(comp_path) if comp_path is not None else None
         raw_rgb = load_rgb_image(raw_path) if raw_path is not None else None
+        if pred_doc is None:
+            return PagePrediction(
+                page_id=gt_doc.page_id,
+                status="missing_document",
+                error_message=f"Prediction image found without Document v5 JSON for page_id='{gt_doc.page_id}'",
+                pred_doc=None,
+                composited_rgb=comp_rgb,
+                raw_rgb=raw_rgb,
+            )
         return PagePrediction(
             page_id=gt_doc.page_id,
             status="ok",
@@ -111,6 +120,7 @@ def evaluate_page_prediction(
     prediction: PagePrediction,
     *,
     source_image_path: Path | None = None,
+    target_lang: str | None = None,
     iou_threshold: float = 0.5,
     delta_e_threshold: float = 2.0,
     max_cer_for_accept: float = 0.05,
@@ -161,9 +171,11 @@ def evaluate_page_prediction(
             "protected_region_violation_rate": round(det.protected_region_violation_rate, 6),
         }
 
-        # Authoritative target language comes strictly from GT (never let predictions disable Rule 1)
-        target_lang = (gt_doc.target_lang or "en").strip() or "en"
-        target_lang_lower = target_lang.lower()
+        # Authoritative target language: explicit CLI/caller override > GT > "en" (never pred_doc)
+        effective_target_lang = (
+            (target_lang or "").strip() or (gt_doc.target_lang or "").strip() or "en"
+        )
+        target_lang_lower = effective_target_lang.lower()
         target_lang_base = target_lang_lower.split("-")[0].split("_")[0]
         cer_entries: list[tuple[str, str, bool]] = []
         wer_scores: list[float] = []
@@ -195,7 +207,7 @@ def evaluate_page_prediction(
                 target_text=ref_text,
                 rendered_ocr_text=pred_text,
                 source_lang=gt_doc.source_lang,
-                target_lang=target_lang,
+                target_lang=effective_target_lang,
             )
             if ghost.is_ghost:
                 ghost_hits += 1
@@ -327,6 +339,7 @@ def evaluate_backend(
     backend: EvaluationBackend,
     *,
     gt_images_dir: str | Path | None = None,
+    target_lang: str | None = None,
     iou_threshold: float = 0.5,
     delta_e_threshold: float = 2.0,
 ) -> BenchmarkReport:
@@ -349,6 +362,7 @@ def evaluate_backend(
             gt_doc,
             pred,
             source_image_path=src_img,
+            target_lang=target_lang,
             iou_threshold=iou_threshold,
             delta_e_threshold=delta_e_threshold,
         )
@@ -423,6 +437,7 @@ def evaluate_directory(
     gt_images_dir: str | Path | None = None,
     pred_images_dir: str | Path | None = None,
     pred_raw_images_dir: str | Path | None = None,
+    target_lang: str | None = None,
     iou_threshold: float = 0.5,
     delta_e_threshold: float = 2.0,
 ) -> BenchmarkReport:
@@ -436,6 +451,7 @@ def evaluate_directory(
         gt_dir,
         backend,
         gt_images_dir=gt_images_dir,
+        target_lang=target_lang,
         iou_threshold=iou_threshold,
         delta_e_threshold=delta_e_threshold,
     )

@@ -103,3 +103,56 @@ def test_bootstrap_single_cluster_rejected_and_glossary_word_boundary() -> None:
     # Mismatched sequence lengths must raise ValueError
     with pytest.raises(ValueError, match="equal length"):
         evaluate_glossary_adherence(["a", "b"], ["c"], g)
+
+
+def test_bootstrap_rejects_non_finite_and_unicode_glossary_boundaries() -> None:
+    # Lossless PSNR=inf or NaN must raise ValueError instead of fabricating p_value
+    with pytest.raises(ValueError, match="finite"):
+        paired_cluster_bootstrap(
+            [float("inf"), 1.0, 1.0], [0.5, 0.5, 0.5], cluster_ids=["w1", "w2", "w3"], resamples=200
+        )
+    with pytest.raises(ValueError, match="finite"):
+        paired_cluster_bootstrap(
+            [1.0, float("nan"), 1.0], [0.5, 0.5, 0.5], cluster_ids=["w1", "w2", "w3"], resamples=200
+        )
+
+    # Accented Latin word boundaries (café/cafés/decafé, René/Renée, Über/Übermensch, naïve/naïvely)
+    cases = [
+        ("カフェ", "café", "We met at the café!", True),
+        ("カフェ", "café", "We visited two cafés yesterday.", False),
+        ("カフェ", "café", "Order a decafé latte.", False),
+        ("ルネ", "René", "Hello, René!", True),
+        ("ルネ", "René", "Hello, Renée!", False),
+        ("超", "Über", "That is über cool.", True),
+        ("超", "Über", "The Übermensch rises.", False),
+        ("素朴", "naïve", "Don't be naïve.", True),
+        ("素朴", "naïve", "He spoke naïvely.", False),
+        # Accented Latin NFD vs NFC normalization
+        ("カフェ", "cafe\u0301", "We met at the café!", True),
+        # Punctuation-terminated spaced terms (C++ vs C++20, Mr. vs Mr.s)
+        ("C++", "C++", "Written in C++ today.", True),
+        ("C++", "C++", "Upgrading to C++20 now.", False),
+        ("氏", "Mr.", "Hello, Mr. Smith.", True),
+        ("氏", "Mr.", "Hello, Mr.s Smith.", False),
+        # Mixed Latin+CJK manga terms inside unspaced Japanese/Chinese/Korean dialogue
+        ("S-Rank", "S級", "俺はS級ハンターだ！", True),
+        ("S-Rank", "S級", "彼はXS級ではない", False),
+        ("AI Translation", "AI翻訳", "最新のAI翻訳ツールを使う", True),
+        ("HP", "HP", "残りのHPが低い！", True),
+        ("HP", "HP", "PHPで書かれたコード", False),
+        ("SSR", "SSR", "伝説のSSRが出た！", True),
+        # Greek & Cyrillic word boundaries
+        ("alpha", "α", "Use α here.", True),
+        ("alpha", "α", "Use αβ here.", False),
+        ("peace", "мир", "Наш мир велик.", True),
+        ("peace", "мир", "Это мирный день.", False),
+        # Unspaced East Asian scripts keep substring matching
+        ("Gate", "忘れられた門", "ついに忘れられた門が開いた！", True),
+        ("Gate", "마법탑", "저기가 마법탑이다!", True),
+    ]
+    for src, tgt, sentence, expected in cases:
+        score = evaluate_glossary_adherence(
+            [src], [sentence], [GlossaryEntry(source=src, target=tgt, case_sensitive=False)]
+        )
+        assert score.applicable_terms == 1
+        assert (score.adhered_terms == 1) is expected, f"Failed on {tgt!r} in {sentence!r}"

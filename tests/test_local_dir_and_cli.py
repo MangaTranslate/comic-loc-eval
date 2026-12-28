@@ -251,3 +251,104 @@ def test_local_dir_missing_image_gt_target_lang_and_cli_none_filtering(tmp_path:
 
     scores, _ = _extract_metric_series(rep.to_dict(), "unmasked_ssim")
     assert scores["p_guard"] is None
+
+    # Prediction image without Document v5 JSON -> status='missing_document' (not 'ok')
+    pred_img_only_dir = tmp_path / "pred_img_only"
+    pred_img_only_dir.mkdir()
+    _write_png(pred_img_only_dir / "p_guard.png", plate)
+    rep_no_doc = evaluate_directory(
+        gt_dir, pred_img_only_dir, gt_images_dir=gt_img_dir, pred_images_dir=pred_img_only_dir
+    )
+    assert rep_no_doc.pages[0].status == "missing_document"
+    assert not rep_no_doc.pages[0].zero_edit_accept
+
+    # Explicit --target-lang override on eval-dir CLI + --non-finite-policy on bootstrap-compare
+    runner = CliRunner()
+    res_tl = runner.invoke(
+        main,
+        ["eval-dir", "--gt", str(gt_dir), "--pred", str(pred_dir), "--target-lang", "fr"],
+    )
+    assert res_tl.exit_code == 0
+
+    rep_inf_a = {
+        "pages": [
+            {"page_id": "p1", "work_id": "w1", "artwork": {"composited": {"psnr_db": float("inf")}}},
+            {"page_id": "p2", "work_id": "w2", "artwork": {"composited": {"psnr_db": 40.0}}},
+            {"page_id": "p3", "work_id": "w3", "artwork": {"composited": {"psnr_db": 42.0}}},
+        ]
+    }
+    rep_inf_b = {
+        "pages": [
+            {"page_id": "p1", "work_id": "w1", "artwork": {"composited": {"psnr_db": 35.0}}},
+            {"page_id": "p2", "work_id": "w2", "artwork": {"composited": {"psnr_db": 36.0}}},
+            {"page_id": "p3", "work_id": "w3", "artwork": {"composited": {"psnr_db": 37.0}}},
+        ]
+    }
+    fa = tmp_path / "inf_a.json"
+    fb = tmp_path / "inf_b.json"
+    fa.write_text(json.dumps(rep_inf_a, allow_nan=True), encoding="utf-8")
+    fb.write_text(json.dumps(rep_inf_b, allow_nan=True), encoding="utf-8")
+
+    # Default policy='error' rejects Inf cleanly
+    r_err = runner.invoke(
+        main, ["bootstrap-compare", "--system-a", str(fa), "--system-b", str(fb), "--metric", "psnr"]
+    )
+    assert r_err.exit_code != 0 and "Non-finite" in r_err.output
+    # Policy='skip' drops the Inf pair and succeeds on remaining 2 clusters
+    r_skip = runner.invoke(
+        main,
+        [
+            "bootstrap-compare",
+            "--system-a",
+            str(fa),
+            "--system-b",
+            str(fb),
+            "--metric",
+            "psnr",
+            "--non-finite-policy",
+            "skip",
+            "--resamples",
+            "200",
+        ],
+    )
+    assert r_skip.exit_code == 0, r_skip.output
+    assert json.loads(r_skip.output)["n_pages"] == 2
+    # Policy='cap' caps Inf to 100.0 and retains all 3 clusters
+    r_cap = runner.invoke(
+        main,
+        [
+            "bootstrap-compare",
+            "--system-a",
+            str(fa),
+            "--system-b",
+            str(fb),
+            "--metric",
+            "psnr",
+            "--non-finite-policy",
+            "cap",
+            "--cap-value",
+            "100.0",
+            "--resamples",
+            "200",
+        ],
+    )
+    assert r_cap.exit_code == 0, r_cap.output
+    assert json.loads(r_cap.output)["n_pages"] == 3
+    # Non-positive --cap-value <= 0 must be rejected cleanly
+    r_bad_cap = runner.invoke(
+        main,
+        [
+            "bootstrap-compare",
+            "--system-a",
+            str(fa),
+            "--system-b",
+            str(fb),
+            "--metric",
+            "psnr",
+            "--non-finite-policy",
+            "cap",
+            "--cap-value",
+            "0",
+        ],
+    )
+    assert r_bad_cap.exit_code != 0 and "> 0" in r_bad_cap.output

@@ -1,6 +1,7 @@
 # `comic-loc-eval`
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/comic-loc-eval.svg)](https://pypi.org/project/comic-loc-eval/)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](pyproject.toml)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25723376.svg)](https://doi.org/10.5281/zenodo.25723376)
 [![Benchmark License: CC0-1.0](https://img.shields.io/badge/Benchmark-CC0--1.0-lightgrey.svg)](docs/metrics_specification.md)
@@ -35,6 +36,8 @@ It requires **zero proprietary API keys, zero accounts, and zero network access*
 ---
 
 ## Installation
+
+Install from [PyPI (`comic-loc-eval`)](https://pypi.org/project/comic-loc-eval/):
 
 ```bash
 pip install comic-loc-eval

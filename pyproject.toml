@@ -64,8 +64,11 @@ dev = [
 comic-loc-eval = "comic_loc_eval.cli:main"
 
 [project.urls]
-Homepage = "https://www.mangatranslate.com"
+Homepage = "https://www.mangatranslate.com/"
 Repository = "https://github.com/MangaTranslate/comic-loc-eval"
+DOI = "https://doi.org/10.5281/zenodo.25723376"
+Preprint = "https://doi.org/10.5281/zenodo.25724001"
+Benchmark = "https://github.com/MangaTranslate/manga-ocr-bench"
 Issues = "https://github.com/MangaTranslate/comic-loc-eval/issues"
 Documentation = "https://github.com/MangaTranslate/comic-loc-eval#readme"
 

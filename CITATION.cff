@@ -42,6 +42,12 @@ identifiers:
     value: "10.5281/zenodo.25723375"
     description: "Zenodo Concept DOI (resolves to all versions of comic-loc-eval)"
   - type: doi
+    value: "10.20944/preprints202612.3312.v1"
+    description: "Canonical Screened Preprint: ComicTrans-Open on Preprints.org"
+  - type: url
+    value: "https://www.preprints.org/manuscript/202612.3312/v1"
+    description: "Canonical Screened Preprint Landing Page: ComicTrans-Open on Preprints.org"
+  - type: doi
     value: "10.5281/zenodo.25724001"
     description: "Companion Preprint: ComicTrans-Open v1.0.0"
   - type: doi

@@ -116,7 +116,7 @@ pytest --cov=comic_loc_eval --cov-report=term-missing
 - **Software License:** MIT (`LICENSE`)
 - **Author & Maintainer:** Ethan Lin ([ORCID `0009-0006-2028-2289`](https://orcid.org/0009-0006-2028-2289)) — Principal Systems Engineer, Ficory LLC (MangaTranslate Research) (`hello@mangatranslate.com`)
 - **Software DOI (v0.1.0):** [`10.5281/zenodo.25723376`](https://doi.org/10.5281/zenodo.25723376) (Concept DOI — all versions: [`10.5281/zenodo.25723375`](https://doi.org/10.5281/zenodo.25723375))
-- **Companion Preprint (*ComicTrans-Open* v1.0.0):** [`10.5281/zenodo.25724001`](https://doi.org/10.5281/zenodo.25724001) (Concept DOI: [`10.5281/zenodo.25724000`](https://doi.org/10.5281/zenodo.25724000))
+- **Companion Preprint (*ComicTrans-Open* v1.0.0):** [Preprints.org (`202612.3312/v1`)](https://www.preprints.org/manuscript/202612.3312/v1) · DOI [`10.20944/preprints202612.3312.v1`](https://doi.org/10.20944/preprints202612.3312.v1) · Zenodo Archive [`10.5281/zenodo.25724001`](https://doi.org/10.5281/zenodo.25724001) (Concept DOI: [`10.5281/zenodo.25724000`](https://doi.org/10.5281/zenodo.25724000))
 - **Companion Benchmark Dataset (`Manga-OCR-Bench` v3.3.0):** [`MangaTranslate/manga-ocr-bench`](https://github.com/MangaTranslate/manga-ocr-bench) · [`10.5281/zenodo.25723340`](https://doi.org/10.5281/zenodo.25723340) (Concept DOI: [`10.5281/zenodo.25723339`](https://doi.org/10.5281/zenodo.25723339))
 - **Repository:** [https://github.com/MangaTranslate/comic-loc-eval](https://github.com/MangaTranslate/comic-loc-eval)
 - **Citation Metadata:** See [`CITATION.cff`](CITATION.cff) and [`paper/paper.md`](paper/paper.md).
